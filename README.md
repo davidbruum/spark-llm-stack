@@ -42,6 +42,7 @@ Afterwards:
 ```bash
 sudo llmctl            # menu
 sudo llmctl status     # overview
+sudo llmctl watch      # live status: loading / autotuning 43/223 / ready / busy
 sudo llmctl help       # all commands
 ```
 
@@ -56,6 +57,7 @@ If llama-swap already runs with keys in `/etc/llama-swap/keys.env` (`LLAMA_SWAP_
 | Task | Command |
 |---|---|
 | Overview | `sudo llmctl status` |
+| Live status (model phase, install progress, GPU) | `sudo llmctl watch` |
 | Install models | `sudo llmctl install` · `install --all` · `install gpt-oss-120b --rate 700 --bg` |
 | Re-attach to a running install | `sudo llmctl attach` |
 | Add a model from Hugging Face | `sudo llmctl add` |

@@ -13,28 +13,106 @@ source "$STACK_DIR/lib/components.sh"
 # =================================================================== Status
 
 cmd_status() {
-  echo "${C_B}Service${C_0}"
-  if systemctl is-active --quiet "$SERVICE"; then ok "$SERVICE is running – http://$(hostname):$(port)/v1  ·  Web UI /ui"
-  else err "$SERVICE is not running (sudo systemctl status $SERVICE)"; fi
-
-  echo; echo "${C_B}Loaded model${C_0}"
-  local running
-  running=$(api GET /running 2>/dev/null | jq -r '.running[]? | "\(.model)  [\(.state)]"' 2>/dev/null)
-  echo "  ${running:-– none –}"
-  docker ps --filter "name=llmswap-" --format '  Container: {{.Names}}  ({{.Status}})'
-
-  local jobs; jobs=$(tmux ls -F '#S' 2>/dev/null | grep '^llmctl-' | tr '\n' ' ')
-  [[ -n $jobs ]] && { echo; echo "${C_B}Running jobs${C_0}"; echo "  $jobs  (sudo llmctl attach)"; }
+  echo "${C_B}Now${C_0}"
+  snapshot
 
   echo; echo "${C_B}Models${C_0}"
   cmd_models
 
-  echo; echo "${C_B}Resources${C_0}"
-  free -g | awk 'NR==2{printf "  RAM (unified): %s GB used of %s GB\n", $3, $2}'
-  df -h "$(models_dir)" | awk 'NR==2{printf "  Disk %s: %s free of %s\n", $6, $4, $2}'
-
   echo; echo "${C_B}API keys${C_0}"
   py keys | awk -F'\t' '{printf "  %-24s %-30s since %s\n", $1, $2, $3}'
+}
+
+# ---------------------------------------------------------- live insight
+
+strip_ansi() { sed -E 's/\x1b\[[0-9;?]*[A-Za-z]//g'; }
+
+# Phase of a starting/running vLLM container, derived from its log
+model_phase() {  # model_phase CONTAINER -> one line
+  local log line
+  log=$(docker logs --tail 200 "$1" 2>&1 | tr '\r' '\n' | strip_ansi | grep -v '^[[:space:]]*$')
+  line=$(grep -E 'ERROR|Traceback|RuntimeError|Error:' <<<"$log" | tail -n1)
+  if [[ -n $line ]] && ! grep -q 'Application startup complete' <<<"$log"; then
+    echo "${C_RED}error:${C_0} ${line:0:110}"; return
+  fi
+  if grep -q 'Application startup complete' <<<"$log"; then
+    line=$(grep -E 'throughput|Running: [0-9]+ reqs' <<<"$log" | tail -n1)
+    if [[ $line =~ Running:\ ([0-9]+)\ reqs ]]; then
+      local reqs=${BASH_REMATCH[1]} gen=""
+      [[ $line =~ generation\ throughput:\ ([0-9.]+) ]] && gen=${BASH_REMATCH[1]}
+      if ((reqs > 0)); then echo "${C_GRN}busy${C_0} – $reqs request(s), ${gen:-?} tok/s"; else echo "${C_GRN}ready${C_0} – idle"; fi
+    else
+      echo "${C_GRN}ready${C_0}"
+    fi
+    return
+  fi
+  line=$(grep -E 'b12x [a-z]+ [a-z_.]+: [0-9]+/[0-9]+|shards: [0-9]+/[0-9]+|Loading (safetensors|weights)|Capturing CUDA graph|torch.compile|Compiling|KV cache|Loading model|Initializing' <<<"$log" | tail -n1)
+  case $line in
+    *"weight loading failed"*) echo "${C_RED}error:${C_0} ${line:0:110}" ;;
+    *shards:*) echo "loading weights – $(grep -oE 'shards: [0-9]+/[0-9]+' <<<"$line" | tail -n1 | cut -d' ' -f2)" ;;
+    *"b12x "*) echo "autotuning – $(grep -oE 'b12x [a-z]+ [a-z_.]+: [0-9]+/[0-9]+' <<<"$line" | sed 's/^b12x //')" ;;
+    *"Capturing CUDA graph"*) echo "capturing CUDA graphs (almost done)" ;;
+    *"KV cache"*) echo "sizing KV cache" ;;
+    *torch.compile*|*Compiling*) echo "compiling" ;;
+    "") echo "starting" ;;
+    *) echo "starting – ${line:0:90}" ;;
+  esac
+}
+
+# Short snapshot of what's happening right now (used by status and watch)
+snapshot() {
+  local svc running c
+  svc=$(systemctl is-active "$SERVICE" 2>/dev/null)
+  if [[ $svc == active ]]; then echo "  Service   ${C_GRN}running${C_0}  ·  http://$(hostname):$(port)/v1"
+  else echo "  Service   ${C_RED}${svc:-unknown}${C_0}  (sudo systemctl status $SERVICE)"; fi
+
+  running=$(api GET /running 2>/dev/null | jq -r '.running[]? | "\(.model)\t\(.state)"' 2>/dev/null)
+  if [[ -z $running ]]; then
+    echo "  Model     – none loaded –  (loads on the first request)"
+  else
+    while IFS=$'\t' read -r m st; do
+      c="llmswap-$m"
+      if docker ps --format '{{.Names}}' | grep -qx "$c"; then
+        echo "  Model     ${C_B}$m${C_0} [$st] · up $(docker ps --filter "name=^${c}$" --format '{{.RunningFor}}' | sed 's/ ago//')"
+        echo "  Phase     $(model_phase "$c")"
+      else
+        echo "  Model     ${C_B}$m${C_0} [$st]"
+      fi
+    done <<<"$running"
+  fi
+
+  local jobs log
+  jobs=$(tmux ls -F '#S' 2>/dev/null | grep '^llmctl-')
+  if [[ -n $jobs ]]; then
+    log=$(ls -t "$LOG_DIR"/install-*.log 2>/dev/null | head -n1)
+    echo "  Install   ${C_YEL}running${C_0} ($(echo $jobs))  ·  sudo llmctl attach"
+    if [[ -n $log ]]; then
+      local cur last
+      cur=$(grep -oE '\[[0-9]+/[0-9]+\] [^ ]+' "$log" | tail -n1 | strip_ansi)
+      last=$(tail -c 4000 "$log" | tr '\r' '\n' | strip_ansi | grep -v '^[[:space:]]*$' | tail -n1)
+      [[ -n $cur ]] && echo "            $cur"
+      [[ -n $last ]] && echo "            ${last:0:110}"
+    fi
+  fi
+
+  local gpu
+  gpu=$(nvidia-smi --query-gpu=utilization.gpu,temperature.gpu,power.draw --format=csv,noheader,nounits 2>/dev/null | head -n1)
+  [[ -n $gpu ]] && IFS=', ' read -r gu gt gp <<<"$gpu" && echo "  GPU       ${gu}% load · ${gt}°C · ${gp} W"
+  free -g | awk 'NR==2{printf "  Memory    %s of %s GB used (unified)\n", $3, $2}'
+  df -h "$(models_dir)" | awk 'NR==2{printf "  Disk      %s free of %s\n", $4, $2}'
+}
+
+cmd_watch() {
+  local interval=${1:-2}
+  tput civis 2>/dev/null; trap 'tput cnorm 2>/dev/null; echo' RETURN
+  while true; do
+    local out; out=$(snapshot 2>/dev/null)
+    clear
+    echo "${C_B}spark-llm-stack${C_0} – live status  ($(date +%H:%M:%S), every ${interval}s · q = quit)"
+    echo
+    echo "$out"
+    read -rsn1 -t "$interval" key && [[ $key == q || $key == Q ]] && break
+  done
 }
 
 cmd_models() {
@@ -538,6 +616,7 @@ cmd_menu() {
     local c
     c=$(ui_menu "What do you want to do?   ($(systemctl is-active "$SERVICE" 2>/dev/null) · port $(port))" \
       status   "Show status" \
+      watch    "Live status (refreshes, q = quit)" \
       install  "Install / download models" \
       attach   "Show running install job (progress)" \
       add      "Add a new model (from Hugging Face)" \
@@ -558,6 +637,7 @@ cmd_menu() {
       quit     "Quit") || return 0
     case $c in
       status) clear; cmd_status; read -rp $'\n[Enter] ' _ ;;
+      watch) cmd_watch ;;
       install) cmd_install ;;
       attach) cmd_attach ;;
       add) cmd_add ;;
@@ -584,7 +664,9 @@ usage() {
   cat <<EOF
 llmctl – manage spark-llm-stack (no arguments: interactive menu)
 
-  status                       service, loaded model, catalog, resources, API keys
+  status                       what's happening now, catalog, API keys
+  watch [SECONDS]              live status: model phase (loading/autotuning/ready/busy),
+                               install progress, GPU, memory (q = quit)
   models                       model catalog with status
   install [IDs|--all] [--rate MBIT] [--bg] [--force]
                                build images + download models + enable them
@@ -613,6 +695,7 @@ main() {
   case $cmd in
     menu) cmd_menu ;;
     status) cmd_status ;;
+    watch|top) cmd_watch "$@" ;;
     models) cmd_models ;;
     install) cmd_install "$@" ;;
     attach) cmd_attach ;;
