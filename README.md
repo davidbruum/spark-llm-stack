@@ -57,6 +57,7 @@ If llama-swap already runs with keys in `/etc/llama-swap/keys.env` (`LLAMA_SWAP_
 |---|---|
 | Overview | `sudo llmctl status` |
 | Install models | `sudo llmctl install` · `install --all` · `install gpt-oss-120b --rate 700 --bg` |
+| Re-attach to a running install | `sudo llmctl attach` |
 | Add a model from Hugging Face | `sudo llmctl add` |
 | Remove a model | `sudo llmctl remove [id]` |
 | Default model | `sudo llmctl default [id]` |
@@ -75,13 +76,15 @@ Everything is also available in the menu (`sudo llmctl`).
 
 ### Installing models
 
-`llmctl install` asks: **all** or **pick** (checklist), then a download limit in Mbit/s (empty = none) and whether to run **in the background**. Background jobs run as a systemd unit and survive a dropped SSH session:
+`llmctl install` asks: **all** or **pick** (checklist), then a download limit in Mbit/s (empty = none) and whether to run **in the background**. Background jobs run in a **tmux session** with live progress bars and survive a dropped SSH session:
 
-```bash
-journalctl -u llmctl-install-<timestamp> -f
-```
+| | |
+|---|---|
+| Detach (job keeps running) | `Ctrl+B`, then `D` |
+| Re-attach | `sudo llmctl attach` |
+| Log file | `/var/log/llmctl/install-<timestamp>.log` |
 
-Per model: build or pull the matching image (once per image) → download weights → enable → regenerate config. Anything already present is skipped.
+Per model: build or pull the matching image (once per image) → download weights → enable → regenerate config. Anything already present is skipped. At the end, if no model is loaded yet, the **default model is loaded automatically** and its start is shown until it is ready – no manual restart needed.
 
 > The download limit throttles **all** incoming traffic on the network interface (`tc` ingress police) and is removed automatically when the job ends.
 

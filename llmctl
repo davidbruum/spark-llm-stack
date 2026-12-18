@@ -23,6 +23,9 @@ cmd_status() {
   echo "  ${running:-– none –}"
   docker ps --filter "name=llmswap-" --format '  Container: {{.Names}}  ({{.Status}})'
 
+  local jobs; jobs=$(tmux ls -F '#S' 2>/dev/null | grep '^llmctl-' | tr '\n' ' ')
+  [[ -n $jobs ]] && { echo; echo "${C_B}Running jobs${C_0}"; echo "  $jobs  (sudo llmctl attach)"; }
+
   echo; echo "${C_B}Models${C_0}"
   cmd_models
 
@@ -70,7 +73,7 @@ ask_install_options() {  # sets RATE and BG
   RATE=$(ui_input "Download limit in Mbit/s (empty = no limit).\nApplies to all incoming traffic on this machine." "") || return 1
   RATE=${RATE//[^0-9]/}
   BG=0
-  ui_yesno "Run in the background?\n\nThe job keeps running as a systemd unit even if your SSH session drops. Follow it with:\n  journalctl -u llmctl-install-… -f" && BG=1
+  ui_yesno "Run in the background?\n\nThe job runs in a tmux session with live progress bars and keeps running if your SSH session drops.\nDetach: Ctrl+B, then D  ·  Re-attach: sudo llmctl attach" && BG=1
   return 0
 }
 
@@ -106,13 +109,23 @@ cmd_install() {
   fi
 
   if ((bg)); then
-    local unit; unit="llmctl-install-$(date +%Y%m%d-%H%M%S)"
-    systemd-run --unit "$unit" --collect --quiet \
-      "$SELF" install --yes ${rate:+--rate "$rate"} $( ((force)) && echo --force) -- "${ids[@]}" \
-      || die "Could not start background job"
-    ok "Running in the background as $unit"
-    echo "   Progress:  journalctl -u $unit -f"
-    echo "   Result:    journalctl -u $unit | grep -E '✓|✗|DONE'"
+    local ts; ts=$(date +%Y%m%d-%H%M%S)
+    local args=(install --yes); [[ -n $rate ]] && args+=(--rate "$rate"); ((force)) && args+=(--force)
+    args+=(-- "${ids[@]}")
+    mkdir -p "$LOG_DIR"
+    if command -v tmux >/dev/null; then
+      local log="$LOG_DIR/install-$ts.log"
+      tmux new-session -d -s "llmctl-$ts" -x 200 -y 50 "$SELF" _bg-run "$log" "${args[@]}" \
+        || die "Could not start background job"
+      ok "Running in tmux session llmctl-$ts – survives SSH disconnects"
+      echo "   Detach: Ctrl+B, then D   ·   Re-attach: sudo llmctl attach   ·   Log: $log"
+      if [[ -t 0 && -t 1 ]]; then sleep 1; tmux attach -t "llmctl-$ts"; fi
+    else
+      local unit="llmctl-install-$ts"
+      systemd-run --unit "$unit" --collect --quiet "$SELF" "${args[@]}" || die "Could not start background job"
+      ok "Running in the background as $unit (install tmux for live progress bars)"
+      echo "   Progress:  sudo journalctl -u $unit -f"
+    fi
     return 0
   fi
 
@@ -133,8 +146,10 @@ run_install() {  # run_install RATE FORCE IDS…
   local good=() bad=()
   rate_limit_on "$rate"
 
+  local n=$# i=0
   for id in "$@"; do
-    echo; info "${C_B}$id${C_0}"
+    ((i++))
+    echo; info "${C_B}[$i/$n] $id${C_0}"
     local ms; ms=$(py model-shell "$id") || { bad+=("$id"); continue; }
     eval "$ms"
 
@@ -175,8 +190,77 @@ run_install() {  # run_install RATE FORCE IDS…
   echo
   ((${#good[@]})) && ok "DONE – installed: ${good[*]}"
   ((${#bad[@]})) && err "Failed: ${bad[*]}"
-  ((${#good[@]})) && echo "   First start of a model: autotuning/compilation, takes 10-20 min."
+  ((${#good[@]})) && load_default_if_idle
   ((${#bad[@]} == 0))
+}
+
+# Load the default model if nothing is loaded yet – no manual restart needed.
+load_default_if_idle() {
+  systemctl is-active --quiet "$SERVICE" || return 0
+  local def running
+  def=$(setting default_model)
+  py enabled | grep -qx "$def" || return 0
+  running=$(api GET /running 2>/dev/null | jq -r '.running[]?.model' 2>/dev/null)
+  if [[ -n $running ]]; then
+    echo "   $running stays loaded – new models load on their first request."
+    return 0
+  fi
+  echo; info "Loading the default model $def …"
+  systemctl restart "$SERVICE"   # llama-swap preloads the default model on start
+  wait_ready "$def"
+}
+
+wait_ready() {  # follow a model's start until it is ready
+  local id=$1 c="llmswap-$1" t=0 limit ms lp=""
+  limit=$(setting health_check_timeout)
+  ms=$(py model-shell "$id") || return 1; eval "$ms"
+  echo "   First start: autotuning/compilation, 10-20 min. Ctrl+C stops watching, not the model."
+  if [[ $M_ENGINE == vllm ]]; then
+    until docker ps --format '{{.Names}}' | grep -qx "$c"; do
+      sleep 2; ((t += 2))
+      ((t > 120)) && { err "Container $c did not start – see: sudo llmctl logs llama-swap"; return 1; }
+    done
+    docker logs -f --tail 5 "$c" 2>&1 &
+    lp=$!
+  fi
+  t=0
+  local rc=0
+  until api GET /running 2>/dev/null | jq -e --arg m "$id" '.running[]? | select(.model==$m and .state=="ready")' >/dev/null 2>&1; do
+    sleep 5; ((t += 5))
+    if ((t > limit)) || { [[ $M_ENGINE == vllm ]] && ! docker ps --format '{{.Names}}' | grep -qx "$c"; }; then
+      rc=1; break
+    fi
+  done
+  [[ -n $lp ]] && { kill "$lp" 2>/dev/null; wait "$lp" 2>/dev/null; }
+  echo
+  if ((rc)); then err "$id did not become ready – see: sudo llmctl logs llama-swap"; return 1; fi
+  ok "$id is ready – http://$(hostname):$(port)/v1  (model: default)"
+}
+
+# Runs inside the tmux session: keeps the terminal (progress bars) and writes a log.
+cmd_bg_run() {
+  local log=$1; shift
+  SHELL=/bin/bash script -qfec "$(printf '%q ' "$SELF" "$@")" "$log"
+  local rc=$?
+  echo
+  if ((rc == 0)); then ok "Job finished."; else err "Job finished with errors (exit $rc) – log: $log"; fi
+  read -rt 3600 -p "Press Enter to close this window." _ || true
+}
+
+cmd_attach() {
+  local sessions s
+  mapfile -t sessions < <(tmux ls -F '#S' 2>/dev/null | grep '^llmctl-')
+  if ((${#sessions[@]} == 0)); then
+    warn "No running install jobs."
+    ls -t "$LOG_DIR"/install-*.log 2>/dev/null | head -n 3 | sed 's/^/   recent log: /'
+    return 0
+  fi
+  s=${sessions[0]}
+  if ((${#sessions[@]} > 1)); then
+    local items=(); for x in "${sessions[@]}"; do items+=("$x" "install job"); done
+    s=$(ui_menu "Which job?" "${items[@]}") || return 0
+  fi
+  tmux attach -t "$s"
 }
 
 # ============================================================== New model
@@ -455,6 +539,7 @@ cmd_menu() {
     c=$(ui_menu "What do you want to do?   ($(systemctl is-active "$SERVICE" 2>/dev/null) · port $(port))" \
       status   "Show status" \
       install  "Install / download models" \
+      attach   "Show running install job (progress)" \
       add      "Add a new model (from Hugging Face)" \
       remove   "Remove a model" \
       default  "Set the default model" \
@@ -474,6 +559,7 @@ cmd_menu() {
     case $c in
       status) clear; cmd_status; read -rp $'\n[Enter] ' _ ;;
       install) cmd_install ;;
+      attach) cmd_attach ;;
       add) cmd_add ;;
       remove) cmd_remove ;;
       default) cmd_default ;;
@@ -502,6 +588,7 @@ llmctl – manage spark-llm-stack (no arguments: interactive menu)
   models                       model catalog with status
   install [IDs|--all] [--rate MBIT] [--bg] [--force]
                                build images + download models + enable them
+  attach                       re-attach to a running background install (progress bars)
   add                          add a new model from Hugging Face (Spark recipe, vLLM or GGUF)
   remove [ID]                  disable a model (optionally delete weights/image)
   default [ID]                 default model (alias 'default', preloaded)
@@ -528,6 +615,8 @@ main() {
     status) cmd_status ;;
     models) cmd_models ;;
     install) cmd_install "$@" ;;
+    attach) cmd_attach ;;
+    _bg-run) cmd_bg_run "$@" ;;
     add) cmd_add ;;
     remove|rm) cmd_remove "$@" ;;
     default) cmd_default "$@" ;;

@@ -5,7 +5,7 @@ install_packages() {
   info "Installing packages"
   apt-get update -qq
   DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-    git cmake build-essential libcurl4-openssl-dev acl jq whiptail \
+    git cmake build-essential libcurl4-openssl-dev acl jq whiptail tmux \
     python3-yaml python3-venv curl openssl iproute2 ufw >/dev/null
   ok "Packages installed"
 }
