@@ -1,0 +1,23 @@
+[Unit]
+Description=llama-swap LLM router (one API for vLLM and llama.cpp)
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+User=llmsvc
+Group=llmsvc
+SupplementaryGroups=docker
+ExecStart=/usr/local/bin/llama-swap \
+  --config /etc/llama-swap/config.yaml \
+  --listen 0.0.0.0:@PORT@ \
+  --watch-config
+Restart=on-failure
+RestartSec=5
+# Give vLLM containers enough time to shut down cleanly
+KillMode=mixed
+TimeoutStopSec=180
+
+[Install]
+WantedBy=multi-user.target

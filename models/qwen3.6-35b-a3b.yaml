@@ -1,0 +1,16 @@
+id: qwen3.6-35b-a3b
+name: Qwen3.6 35B-A3B GGUF (llama.cpp)
+description: Small MoE model, starts in seconds (llama.cpp)
+engine: llamacpp
+hf_repo: unsloth/Qwen3.6-35B-A3B-MTP-GGUF
+gguf_include: ["*UD-Q4_K_XL*"]   # which files to download from the repo (quantization)
+vision: false                    # true = also download the mmproj file and pass --mmproj
+size_gb: 22
+aliases: []
+args:
+  - -ngl 999
+  - --flash-attn on
+  - --jinja
+  - -c 65536
+  - --spec-type draft-mtp
+  - --spec-draft-n-max 3

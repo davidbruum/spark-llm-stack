@@ -1,0 +1,4 @@
+# local state – does not belong in the repo
+state/
+*.tmp
+__pycache__/

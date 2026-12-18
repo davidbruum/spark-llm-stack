@@ -1,0 +1,15 @@
+id: qwen3.8-27b
+name: Qwen3.8 27B NVFP4 (vLLM)
+description: Dense 27B model, example from eugr/spark-vllm-docker
+engine: vllm
+hf_repo: nvidia/Qwen3.8-27B-NVFP4
+size_gb: 18
+image: vllm-node
+image_source: eugr
+image_build_args: []
+aliases: []
+env: {}
+args:
+  - --kv-cache-dtype fp8
+  - --max-model-len 65536
+  - --gpu-memory-utilization 0.6

@@ -1,0 +1,26 @@
+id: muse-glimmer
+name: Muse Glimmer 30B NVFP4 (vLLM, Vision)
+description: Meta Muse Glimmer, 30B dense, vision + tool calling, 128K context
+engine: vllm
+hf_repo: Inferact/Muse-Glimmer-30B-NVFP4-W4A4
+size_gb: 26
+# According to the vLLM recipe the official image runs on GB10 (vLLM >= 0.28).
+# If not: image: vllm-node, image_source: eugr, image_build_args: []
+image: vllm/vllm-openai:v0.28.0
+image_source: pull
+image_build_args: []
+source: recipes.vllm.ai meta-models/Muse-Glimmer-30B (dgx_spark_gb10, nvfp4)
+aliases: [muse]
+env: {}
+args:
+  - --tensor-parallel-size 1
+  - --enable-auto-tool-choice
+  - --tool-call-parser muse_glimmer
+  - --reasoning-parser muse_glimmer
+  - --generation-config auto
+  - --gpu-memory-utilization 0.75
+filters:
+  setParams:
+    temperature?: 1.0
+    top_p?: 0.95
+    top_k?: 64

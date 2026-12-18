@@ -1,0 +1,13 @@
+# Default settings. setup.sh copies them to state/settings.yaml –
+# edit them there (or: sudo llmctl settings).
+listen_port: 8080            # port of the API and web UI
+start_port: 5800             # internal ports of the model containers (5800, 5801, …)
+health_check_timeout: 3600   # seconds; the first start with autotuning can take >15 min
+models_dir: /srv/llm-models  # setup.sh asks on first run
+llama_server: /opt/llama.cpp/build/bin/llama-server
+default_model: qwen3.8-flash-next   # gets alias "default", is preloaded and stays loaded
+default_ttl: 1800            # idle seconds before other models are unloaded
+allowed_cidrs: []            # networks/IPs allowed to reach the API, e.g. [192.168.1.0/24] (llmctl firewall)
+eugr_dir: /opt/spark-vllm-docker   # community repo with Spark images, recipes and mods
+docker_privileged: false     # true = run containers with --privileged (like eugr's launch-cluster.sh);
+                             # only needed for mods such as drop-caches. Default: seccomp=unconfined

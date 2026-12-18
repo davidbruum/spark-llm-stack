@@ -1,0 +1,50 @@
+id: qwen3.8-flash-next
+name: Qwen3.8 Flash Next NVFP4 (vLLM)
+description: Default model for chat, agents and tool calling (multimodal)
+engine: vllm
+hf_repo: local-inference-lab/Qwen3.8-Flash-Next-NVFP4
+size_gb: 101
+image: vllm-node-b12x
+image_source: eugr              # eugr = /opt/spark-vllm-docker/build-and-copy.sh, pull = docker pull
+image_build_args: [--exp-b12x]
+source: eugr recipe qwen3.8-flash-next-nvfp4-solo.yaml (as of 2026-11, tested on GB10 hardware)
+# Note: the recipe was updated on 2026-12-17 (repo nvidia/Qwen3.8-Flash-Next-FP4-Local,
+# additional B12X_*/VLLM_* variables). This version works – only after an image update,
+# regenerate it with 'llmctl add' + recipe and compare.
+aliases: [flash-next]
+env:
+  VLLM_PLE_TABLE_MEMORY: disk
+  CUTE_DSL_ARCH: sm_121a
+  SAFETENSORS_FAST_GPU: "1"
+  VLLM_WORKER_MULTIPROC_METHOD: spawn
+  VLLM_SSM_CONV_STATE_LAYOUT: DS
+  VLLM_USE_AOT_COMPILE: "1"
+  VLLM_USE_MEGA_AOT_ARTIFACT: "1"
+  VLLM_USE_V2_MODEL_RUNNER: "1"
+  B12X_POLICY_MODE: auto
+args:
+  - --trust-remote-code
+  - --tensor-parallel-size 1
+  - --pipeline-parallel-size 1
+  - --mamba-cache-mode align
+  - --enable-prefix-caching
+  - --enable-chunked-prefill
+  - --dtype bfloat16
+  - --kv-cache-dtype fp8
+  - --quantization modelopt_mixed
+  - --block-size 16
+  - --load-format b12x
+  - --max-model-len 262144
+  - --max-num-seqs 8
+  - --max-num-batched-tokens 4096
+  - --speculative-config '{"method":"mtp","num_speculative_tokens":4}'
+  - --gdn-decode-kernel b12x
+  - --linear-backend b12x
+  - --moe-backend b12x
+  - --no-enable-flashinfer-autotune
+  - --mm-encoder-tp-mode data
+  - --reasoning-parser qwen3
+  - --tool-call-parser qwen3_xml
+  - --enable-auto-tool-choice
+  - --compilation-config '{"pass_config":{"fuse_act_quant":true}}'
+  - --gpu-memory-utilization 0.8

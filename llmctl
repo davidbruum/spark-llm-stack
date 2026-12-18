@@ -1,0 +1,547 @@
+#!/usr/bin/env bash
+# llmctl – manage spark-llm-stack (llama-swap + vLLM + llama.cpp on DGX Spark / GB10)
+#
+# No arguments: interactive menu. All commands: llmctl help
+set -uo pipefail
+
+SELF="$(readlink -f "${BASH_SOURCE[0]}")"
+# shellcheck source=lib/common.sh
+source "$(dirname "$SELF")/lib/common.sh"
+# shellcheck source=lib/components.sh
+source "$STACK_DIR/lib/components.sh"
+
+# =================================================================== Status
+
+cmd_status() {
+  echo "${C_B}Service${C_0}"
+  if systemctl is-active --quiet "$SERVICE"; then ok "$SERVICE is running – http://$(hostname):$(port)/v1  ·  Web UI /ui"
+  else err "$SERVICE is not running (sudo systemctl status $SERVICE)"; fi
+
+  echo; echo "${C_B}Loaded model${C_0}"
+  local running
+  running=$(api GET /running 2>/dev/null | jq -r '.running[]? | "\(.model)  [\(.state)]"' 2>/dev/null)
+  echo "  ${running:-– none –}"
+  docker ps --filter "name=llmswap-" --format '  Container: {{.Names}}  ({{.Status}})'
+
+  echo; echo "${C_B}Models${C_0}"
+  cmd_models
+
+  echo; echo "${C_B}Resources${C_0}"
+  free -g | awk 'NR==2{printf "  RAM (unified): %s GB used of %s GB\n", $3, $2}'
+  df -h "$(models_dir)" | awk 'NR==2{printf "  Disk %s: %s free of %s\n", $6, $4, $2}'
+
+  echo; echo "${C_B}API keys${C_0}"
+  py keys | awk -F'\t' '{printf "  %-24s %-30s since %s\n", $1, $2, $3}'
+}
+
+cmd_models() {
+  local default; default=$(setting default_model)
+  printf "  %-22s %-9s %6s  %-11s %-8s %-7s %s\n" ID ENGINE GB DOWNLOADED ENABLED IMAGE NAME
+  while IFS=$'\t' read -r id engine size dl en image name; do
+    local img="-"
+    if [[ $engine == vllm ]]; then image_exists "$image" && img="yes" || img="no"; fi
+    local mark=""; [[ $id == "$default" ]] && mark=" ${C_GRN}(default)${C_0}"
+    printf "  %-22s %-9s %6s  %-11s %-8s %-7s %s%s\n" "$id" "$engine" "$size" "$dl" "$en" "$img" "$name" "$mark"
+  done < <(py models)
+}
+
+# ================================================================ Install
+
+select_models() {  # -> stdout: IDs
+  local mode
+  mode=$(ui_menu "Which models do you want to install?" \
+    all "All models in the catalog" \
+    pick "Pick models (arrow keys + space)") || return 1
+  if [[ $mode == all ]]; then
+    py models | cut -f1 | tr '\n' ' '
+    return 0
+  fi
+  local items=()
+  while IFS=$'\t' read -r id engine size dl en image name; do
+    local note=""
+    if [[ $dl == yes ]] && { [[ $engine != vllm ]] || image_exists "$image"; }; then note=" · installed"
+    elif [[ $dl == yes ]]; then note=" · downloaded, image missing"; fi
+    items+=("$id" "$(printf '%-38s %4s GB  %s%s' "$name" "$size" "$engine" "$note")" "OFF")
+  done < <(py models)
+  ui_checklist "Select models (already installed ones are skipped)" "${items[@]}"
+}
+
+ask_install_options() {  # sets RATE and BG
+  RATE=$(ui_input "Download limit in Mbit/s (empty = no limit).\nApplies to all incoming traffic on this machine." "") || return 1
+  RATE=${RATE//[^0-9]/}
+  BG=0
+  ui_yesno "Run in the background?\n\nThe job keeps running as a systemd unit even if your SSH session drops. Follow it with:\n  journalctl -u llmctl-install-… -f" && BG=1
+  return 0
+}
+
+cmd_install() {
+  local ids=() yes=0 rate="" force=0 bg=0
+  while (($#)); do
+    case $1 in
+      --yes|-y) yes=1 ;;
+      --rate) rate=$2; shift ;;
+      --force) force=1 ;;
+      --bg) bg=1 ;;
+      --all) mapfile -t ids < <(py models | cut -f1) ;;
+      --) ;;
+      *) ids+=("$1") ;;
+    esac
+    shift
+  done
+
+  if ((${#ids[@]} == 0)); then
+    local sel; sel=$(select_models) || return 0
+    read -ra ids <<<"$sel"
+    ((${#ids[@]})) || { warn "Nothing selected"; return 0; }
+  fi
+  if ((yes == 0)); then
+    local total=0 ms
+    for id in "${ids[@]}"; do
+      ms=$(py model-shell "$id") || return 1; eval "$ms"
+      [[ $M_SIZE =~ ^[0-9]+$ ]] && ! is_installed "$id" && ((total += M_SIZE))
+    done
+    ui_yesno "Install: ${ids[*]}\n\nTo download: approx. ${total} GB (installed models are skipped).\nFree: $(df -h "$(models_dir)" | awk 'NR==2{print $4}')" || return 0
+    ask_install_options || return 0
+    rate=$RATE bg=$BG
+  fi
+
+  if ((bg)); then
+    local unit; unit="llmctl-install-$(date +%Y%m%d-%H%M%S)"
+    systemd-run --unit "$unit" --collect --quiet \
+      "$SELF" install --yes ${rate:+--rate "$rate"} $( ((force)) && echo --force) -- "${ids[@]}" \
+      || die "Could not start background job"
+    ok "Running in the background as $unit"
+    echo "   Progress:  journalctl -u $unit -f"
+    echo "   Result:    journalctl -u $unit | grep -E '✓|✗|DONE'"
+    return 0
+  fi
+
+  run_install "$rate" "$force" "${ids[@]}"
+}
+
+is_installed() {  # downloaded and (for vLLM) image present
+  local id=$1 ms; ms=$(py model-shell "$id") || return 1
+  local M_ENGINE M_IMAGE; eval "$ms"
+  py models | awk -F'\t' -v i="$id" '$1==i && $4=="yes"{f=1} END{exit !f}' || return 1
+  [[ $M_ENGINE != vllm ]] || image_exists "$M_IMAGE"
+}
+
+run_install() {  # run_install RATE FORCE IDS…
+  local rate=$1 force=$2; shift 2
+  local md; md=$(models_dir)
+  local -A done_images=()
+  local good=() bad=()
+  rate_limit_on "$rate"
+
+  for id in "$@"; do
+    echo; info "${C_B}$id${C_0}"
+    local ms; ms=$(py model-shell "$id") || { bad+=("$id"); continue; }
+    eval "$ms"
+
+    # Already complete? Then just enable it.
+    if [[ $force != 1 ]] && is_installed "$id"; then
+      ok "$id is already installed – skipped (re-download: --force)"; good+=("$id"); continue
+    fi
+
+    if [[ $M_ENGINE == vllm && -z ${done_images[$M_IMAGE]:-} ]]; then
+      if ensure_image "$M_IMAGE" "$M_IMAGE_SOURCE" "$M_BUILD_ARGS" "$force"; then
+        done_images[$M_IMAGE]=1
+      else
+        err "$id: image failed"; bad+=("$id"); continue
+      fi
+    fi
+
+    local dl=(download "$M_HF_REPO")
+    if [[ $M_ENGINE == llamacpp ]]; then
+      dl+=(--local-dir "$md/gguf/$M_ID")
+      while IFS= read -r pat; do [[ -n $pat ]] && dl+=(--include "$pat"); done <<<"$M_INCLUDE"
+    fi
+    while IFS= read -r pat; do [[ -n $pat ]] && dl+=(--exclude "$pat"); done <<<"$M_EXCLUDE"
+
+    info "Downloading $M_HF_REPO (approx. $M_SIZE GB)"
+    if hf "${dl[@]}"; then
+      ok "$id downloaded"; good+=("$id")
+    else
+      err "$id: download failed (token required? → llmctl hf-token)"; bad+=("$id")
+    fi
+  done
+
+  rate_limit_off
+  fix_model_perms
+  if ((${#good[@]})); then
+    py enable "${good[@]}"
+    apply_config || true
+  fi
+  echo
+  ((${#good[@]})) && ok "DONE – installed: ${good[*]}"
+  ((${#bad[@]})) && err "Failed: ${bad[*]}"
+  ((${#good[@]})) && echo "   First start of a model: autotuning/compilation, takes 10-20 min."
+  ((${#bad[@]} == 0))
+}
+
+# ============================================================== New model
+
+cmd_add() {
+  local repo id engine file
+  repo=$(ui_input "Hugging Face repo of the model (e.g. org/model-name)" "") || return 0
+  [[ $repo == */* ]] || die "Invalid repo: $repo"
+  local suggest; suggest=$(echo "${repo#*/}" | tr 'A-Z' 'a-z' | sed 's/[^a-z0-9._-]/-/g')
+  id=$(ui_input "Short ID for the API (a-z, 0-9, . _ -)" "$suggest") || return 0
+
+  local recipes=() r
+  if [[ -d $EUGR_DIR/recipes ]]; then
+    git -C "$EUGR_DIR" pull -q --ff-only 2>/dev/null || true
+    while IFS= read -r r; do recipes+=("$r"); done < <(grep -lis -- "${repo}" "$EUGR_DIR"/recipes/*.yaml 2>/dev/null)
+  fi
+
+  local opts=()
+  ((${#recipes[@]})) && opts+=(recipe "vLLM with a Spark recipe (${#recipes[@]} matching – recommended)")
+  opts+=(recipe-any "vLLM with another Spark recipe from the list"
+         vllm "vLLM, manual (safetensors/NVFP4/FP8)"
+         gguf "llama.cpp (GGUF)")
+  engine=$(ui_menu "How should $repo run?" "${opts[@]}") || return 0
+
+  case $engine in
+    recipe|recipe-any)
+      local list=() pick
+      if [[ $engine == recipe-any ]]; then mapfile -t recipes < <(ls "$EUGR_DIR"/recipes/*.yaml 2>/dev/null); fi
+      ((${#recipes[@]})) || die "No recipes in $EUGR_DIR/recipes"
+      for r in "${recipes[@]}"; do list+=("$(basename "$r" .yaml)" "$(grep -m1 -E '^name:' "$r" | cut -d: -f2- | xargs)"); done
+      pick=$(ui_menu "Choose a recipe" "${list[@]}") || return 0
+      file=$(py from-recipe "$EUGR_DIR/recipes/$pick.yaml" "$id") || return 1
+      sed -i "s|^hf_repo: .*|hf_repo: $repo|" "$file"
+      ;;
+    vllm)
+      local image src bargs args
+      image=$(ui_menu "Runtime image" \
+        vllm-node "eugr standard (vllm-node)" \
+        vllm-node-b12x "eugr B12X – NVFP4 with b12x kernels" \
+        vllm-node-mxfp4 "eugr MXFP4 – gpt-oss family" \
+        official "official vllm/vllm-openai (enter tag)") || return 0
+      case $image in
+        vllm-node) src=eugr bargs="" ;;
+        vllm-node-b12x) src=eugr bargs="--exp-b12x" ;;
+        vllm-node-mxfp4) src=eugr bargs="--exp-mxfp4" ;;
+        official) src=pull bargs=""; image=$(ui_input "Image" "vllm/vllm-openai:latest") || return 0 ;;
+      esac
+      args=$(ui_input "vLLM arguments (add parsers for the model, e.g. --reasoning-parser qwen3 --tool-call-parser hermes --enable-auto-tool-choice)" \
+        "--kv-cache-dtype fp8 --enable-prefix-caching --max-model-len 65536 --gpu-memory-utilization 0.8") || return 0
+      file=$(py new-model --id "$id" --engine vllm --hf-repo "$repo" --image "$image" \
+        --image-source "$src" --build-args "$bargs" --args "$args") || return 1
+      ;;
+    gguf)
+      local quant args vision=()
+      quant=$(ui_input "Quantization / file pattern (e.g. Q4_K_M or UD-Q4_K_XL)" "Q4_K_M") || return 0
+      args=$(ui_input "llama-server arguments" "-ngl 999 --flash-attn on --jinja -c 65536") || return 0
+      ui_yesno "Is it a vision model (also download the mmproj file)?" default_no && vision=(--vision --include "*mmproj*F16*")
+      file=$(py new-model --id "$id" --engine llamacpp --hf-repo "$repo" --include "*${quant}*" \
+        "${vision[@]}" --args "$args") || return 1
+      ;;
+  esac
+
+  if has_ui; then whiptail --title "$file" --scrolltext --textbox "$file" 30 100; else cat "$file"; fi
+  if ui_yesno "Edit the model file now (name, aliases, size_gb, arguments)?" default_no; then
+    "${EDITOR:-nano}" "$file"
+  fi
+  ok "Catalog entry: $file"
+  if ui_yesno "Download and enable $id now?"; then
+    cmd_install "$id"
+  else
+    echo "   Later: sudo llmctl install $id"
+  fi
+}
+
+# =========================================================== Remove model
+
+pick_enabled() {  # -> stdout id
+  local items=() id
+  while IFS= read -r id; do [[ -n $id ]] && items+=("$id" "$(py model-shell "$id" | grep '^M_NAME=' | cut -d= -f2- | tr -d "'")"); done < <(py enabled)
+  ((${#items[@]})) || { warn "No models enabled"; return 1; }
+  ui_menu "${1:-Choose a model}" "${items[@]}"
+}
+
+cmd_remove() {
+  local id=${1:-}
+  [[ -n $id ]] || id=$(pick_enabled "Which model do you want to remove?") || return 0
+  local ms; ms=$(py model-shell "$id") || return 1; eval "$ms"
+  ui_yesno "Disable $id? (removes it from the API)" || return 0
+  py disable "$id"
+  [[ $(setting default_model) == "$id" ]] && warn "$id was the default model – please choose a new one (llmctl default)"
+  apply_config
+  local md; md=$(models_dir)
+  if ui_yesno "Also delete the weights to free disk space (approx. $M_SIZE GB)?" default_no; then
+    if [[ $M_ENGINE == vllm ]]; then rm -rf "$md/hf/hub/models--${M_HF_REPO//\//--}"; else rm -rf "${md:?}/gguf/$M_ID"; fi
+    ok "Weights deleted"
+  fi
+  if [[ $M_ENGINE == vllm ]] && image_exists "$M_IMAGE"; then
+    local used=0 other
+    for other in $(py enabled); do
+      eval "$(py model-shell "$other" | sed 's/^M_/O_/')"
+      [[ ${O_IMAGE:-} == "$M_IMAGE" ]] && used=1
+    done
+    ((used)) || { ui_yesno "Image $M_IMAGE is not used by any other model. Delete it?" default_no && docker rmi "$M_IMAGE"; }
+  fi
+}
+
+cmd_default() {
+  local id=${1:-}
+  [[ -n $id ]] || id=$(pick_enabled "Default model (alias 'default', preloaded)") || return 0
+  py set default_model "$id"
+  apply_config
+  ok "Default model: $id – preloaded on next restart, alias 'default' applies immediately"
+}
+
+# ================================================================ API keys
+# Keys get any name you like: a person ("anna"), an agent ("hermes") or an app ("open-webui").
+
+show_key() {  # show_key NAME KEY
+  local text="API key \"$1\":\n\n$2\n\nURL: http://$(hostname):$(port)/v1   ·   model: default\n\nStore or hand it over securely now (e.g. a password manager). Show it again later: sudo llmctl key show $1"
+  if has_ui; then whiptail --title "$UI_TITLE" --msgbox "$text" 18 90; fi
+  echo -e "\n${C_B}$1${C_0}: $2\n"
+}
+
+pick_key() {
+  local items=()
+  while IFS=$'\t' read -r slug name created; do items+=("$slug" "$name (since $created)"); done < <(py keys)
+  ((${#items[@]})) || { warn "No API keys"; return 1; }
+  ui_menu "${1:-Choose an API key}" "${items[@]}"
+}
+
+cmd_key() {
+  local sub=${1:-}; shift || true
+  case $sub in
+    add|new)
+      local name=${1:-} out slug key
+      [[ -n $name ]] || name=$(ui_input "Name for the new API key – anything you like: a person (anna), an agent (hermes), an app (open-webui) …" "") || return 0
+      [[ -n $name ]] || return 0
+      out=$(py key-add "$name") || return 1
+      slug=${out%%$'\t'*}; key=${out#*$'\t'}
+      apply_config
+      ok "API key \"$slug\" created"
+      show_key "$slug" "$key" ;;
+    remove|rm|delete)
+      local slug=${1:-}
+      [[ -n $slug ]] || slug=$(pick_key "Which API key do you want to delete? (revoked immediately)") || return 0
+      ui_yesno "Really delete API key \"$slug\"? Everything using it loses access immediately." default_no || return 0
+      py key-remove "$slug" && apply_config && ok "$slug deleted" ;;
+    rotate)
+      local slug=${1:-} key
+      [[ -n $slug ]] || slug=$(pick_key "Which API key do you want to rotate?") || return 0
+      ui_yesno "Generate a new value for \"$slug\"? The old one stops working immediately." || return 0
+      key=$(py key-rotate "$slug") && apply_config && show_key "$slug" "$key" ;;
+    show)
+      local slug=${1:-}
+      [[ -n $slug ]] || slug=$(pick_key "Which API key do you want to show?") || return 0
+      show_key "$slug" "$(py key-get "$slug")" ;;
+    list|"")
+      py keys | awk -F'\t' 'BEGIN{printf "  %-24s %-30s %s\n","ID","NAME","CREATED"}{printf "  %-24s %-30s %s\n",$1,$2,$3}' ;;
+    *) die "Unknown: llmctl key $sub (add|remove|rotate|show|list)" ;;
+  esac
+}
+
+cmd_hf_token() {
+  local t
+  t=$(ui_password "Hugging Face token (for gated models and faster downloads; empty = remove)") || return 0
+  if [[ -z $t ]]; then rm -f "$HF_TOKEN_FILE"; ok "Token removed"; return 0; fi
+  (umask 077; printf '%s' "$t" > "$HF_TOKEN_FILE"); ok "Token saved ($HF_TOKEN_FILE)"
+}
+
+# ================================================================ Updates
+
+cmd_update() {
+  local sel
+  sel=$(ui_checklist "What do you want to update?" \
+    stack "This repo (git pull)" ON \
+    llamaswap "llama-swap (latest release, restarts the service)" ON \
+    images "vLLM images of enabled models (next start re-runs autotuning!)" OFF \
+    llamacpp "Rebuild llama.cpp (5-10 min)" OFF \
+    hfcli "Hugging Face CLI" ON) || return 0
+  [[ -n $sel ]] || return 0
+  local restart=0
+  for s in $sel; do
+    case $s in
+      stack)
+        if [[ -d $STACK_DIR/.git ]]; then git -C "$STACK_DIR" pull --ff-only && ok "Repo updated"
+        else warn "$STACK_DIR is not a git repository"; fi ;;
+      llamaswap) install_llama_swap; restart=1 ;;
+      hfcli) setup_venv ;;
+      llamacpp) build_llama_cpp ;;
+      images)
+        setup_eugr
+        local -A seen=()
+        for id in $(py enabled); do
+          eval "$(py model-shell "$id")"
+          [[ $M_ENGINE == vllm && -z ${seen[$M_IMAGE]:-} ]] || continue
+          seen[$M_IMAGE]=1
+          ensure_image "$M_IMAGE" "$M_IMAGE_SOURCE" "$M_BUILD_ARGS" 1
+        done
+        warn "New images: the next start of each model re-tunes/recompiles (10-20 min)."
+        restart=1 ;;
+    esac
+  done
+  apply_config
+  if ((restart)) && ui_yesno "Restart llama-swap now? The loaded model will be reloaded."; then
+    systemctl restart "$SERVICE" && ok "Restarted"
+  fi
+}
+
+# ============================================================ Test / logs
+
+cmd_test() {
+  local model=${1:-}
+  [[ -n $model ]] || model=$(pick_enabled "Which model do you want to test? (loads it if needed – may take a while)") || return 0
+  info "Asking $model … (if it has to load first: be patient)"
+  local body resp
+  body=$(jq -nc --arg m "$model" '{model:$m,max_tokens:4096,messages:[{role:"user",content:"Answer in one sentence: who are you?"}]}')
+  resp=$(api POST /v1/chat/completions "$body") || die "Cannot reach llama-swap"
+  if jq -e '.choices[0]' >/dev/null 2>&1 <<<"$resp"; then
+    local content; content=$(jq -r '.choices[0].message.content // empty' <<<"$resp")
+    if [[ -n $content ]]; then ok "$content"
+    else warn "Only reasoning, no answer (max_tokens reached?): $(jq -r '.choices[0].finish_reason' <<<"$resp")"; fi
+    jq -r '.usage | "   Tokens: \(.prompt_tokens) in, \(.completion_tokens) out"' <<<"$resp" 2>/dev/null
+  else
+    err "$(jq -r '.error.message // .' <<<"$resp" 2>/dev/null || echo "$resp")"
+  fi
+}
+
+cmd_logs() {
+  local what=${1:-}
+  if [[ -z $what ]]; then
+    local items=(llama-swap "Router log (journalctl)")
+    while IFS= read -r c; do [[ -n $c ]] && items+=("$c" "Model container"); done < <(docker ps --filter name=llmswap- --format '{{.Names}}')
+    what=$(ui_menu "Which log? (Ctrl+C to quit)" "${items[@]}") || return 0
+  fi
+  if [[ $what == llama-swap ]]; then journalctl -u "$SERVICE" -n 100 -f
+  else [[ $what == llmswap-* ]] || what="llmswap-$what"; docker logs -f --tail 100 "$what"; fi
+}
+
+# ===================================================== Firewall / settings
+
+cmd_firewall() {
+  local cidrs p n
+  cidrs=$(ui_input "Networks/IPs allowed to reach port $(port) (space-separated, e.g. 192.168.1.0/24 10.0.0.5)" "$(setting allowed_cidrs)") || return 0
+  py set allowed_cidrs "[$(echo "$cidrs" | xargs | sed 's/ /, /g')]"
+  p=$(port)
+  ufw allow OpenSSH >/dev/null
+  # remove previous rules of this stack
+  while n=$(ufw status numbered | grep 'llm-stack' | head -n1 | sed -E 's/^\[ *([0-9]+)\].*/\1/') && [[ -n $n ]]; do
+    ufw --force delete "$n" >/dev/null
+  done
+  for c in $cidrs; do ufw allow from "$c" to any port "$p" proto tcp comment llm-stack >/dev/null && ok "Allowed: $c → port $p"; done
+  if ! ufw status | grep -q "Status: active"; then
+    ui_yesno "ufw is not active. Enable it now? (SSH stays allowed)" && ufw --force enable
+  fi
+  ufw status | grep -E "Status|$p|OpenSSH"
+}
+
+cmd_settings() {
+  py init-settings >/dev/null
+  local before after
+  before=$(port)
+  "${EDITOR:-nano}" "$STACK_DIR/state/settings.yaml"
+  after=$(port)
+  apply_config
+  if [[ $before != "$after" ]]; then
+    install_service
+    systemctl restart "$SERVICE" && ok "Port changed to $after – service restarted (firewall: llmctl firewall)"
+  fi
+}
+
+# ================================================================== Menu
+
+cmd_menu() {
+  while true; do
+    local c
+    c=$(ui_menu "What do you want to do?   ($(systemctl is-active "$SERVICE" 2>/dev/null) · port $(port))" \
+      status   "Show status" \
+      install  "Install / download models" \
+      add      "Add a new model (from Hugging Face)" \
+      remove   "Remove a model" \
+      default  "Set the default model" \
+      keyadd   "Create an API key (person, agent or app)" \
+      keyrm    "Delete an API key (offboarding)" \
+      rotate   "Rotate an API key" \
+      showkey  "Show an API key" \
+      keys     "List API keys" \
+      test     "Test a model" \
+      logs     "View logs" \
+      update   "Updates (llama-swap, images, llama.cpp, repo)" \
+      firewall "Firewall rules" \
+      hftoken  "Set Hugging Face token" \
+      settings "Edit settings" \
+      restart  "Restart llama-swap" \
+      quit     "Quit") || return 0
+    case $c in
+      status) clear; cmd_status; read -rp $'\n[Enter] ' _ ;;
+      install) cmd_install ;;
+      add) cmd_add ;;
+      remove) cmd_remove ;;
+      default) cmd_default ;;
+      keyadd) cmd_key add ;;
+      keyrm) cmd_key remove ;;
+      rotate) cmd_key rotate ;;
+      showkey) cmd_key show; read -rp "[Enter] " _ ;;
+      keys) clear; cmd_key list; read -rp $'\n[Enter] ' _ ;;
+      test) cmd_test; read -rp $'\n[Enter] ' _ ;;
+      logs) cmd_logs ;;
+      update) cmd_update; read -rp $'\n[Enter] ' _ ;;
+      firewall) cmd_firewall; read -rp $'\n[Enter] ' _ ;;
+      hftoken) cmd_hf_token ;;
+      settings) cmd_settings ;;
+      restart) ui_yesno "Restart? The loaded model will be reloaded." && systemctl restart "$SERVICE" ;;
+      quit) return 0 ;;
+    esac
+  done
+}
+
+usage() {
+  cat <<EOF
+llmctl – manage spark-llm-stack (no arguments: interactive menu)
+
+  status                       service, loaded model, catalog, resources, API keys
+  models                       model catalog with status
+  install [IDs|--all] [--rate MBIT] [--bg] [--force]
+                               build images + download models + enable them
+  add                          add a new model from Hugging Face (Spark recipe, vLLM or GGUF)
+  remove [ID]                  disable a model (optionally delete weights/image)
+  default [ID]                 default model (alias 'default', preloaded)
+  key add|remove|rotate|show|list [NAME]
+                               API keys with any name (person, agent, app)
+  hf-token                     set Hugging Face token
+  update                       repo, llama-swap, images, llama.cpp, hf CLI
+  test [ID]                    send a test request to a model
+  logs [llama-swap|ID]         follow logs
+  firewall                     ufw rules for the API port
+  settings                     edit state/settings.yaml
+  genconfig                    regenerate $CONFIG_OUT
+  restart                      restart llama-swap
+EOF
+}
+
+main() {
+  local cmd=${1:-menu}; shift || true
+  case $cmd in help|-h|--help) usage; return 0 ;; esac
+  require_root "$cmd"
+  py init-settings >/dev/null
+  case $cmd in
+    menu) cmd_menu ;;
+    status) cmd_status ;;
+    models) cmd_models ;;
+    install) cmd_install "$@" ;;
+    add) cmd_add ;;
+    remove|rm) cmd_remove "$@" ;;
+    default) cmd_default "$@" ;;
+    key|keys) cmd_key "$@" ;;
+    hf-token) cmd_hf_token ;;
+    update) cmd_update ;;
+    test) cmd_test "$@" ;;
+    logs) cmd_logs "$@" ;;
+    firewall) cmd_firewall ;;
+    settings) cmd_settings ;;
+    genconfig) apply_config ;;
+    restart) systemctl restart "$SERVICE" && ok "restarted" ;;
+    *) usage; return 1 ;;
+  esac
+}
+
+main "$@"
