@@ -1,27 +1,23 @@
 id: gpt-oss-120b
 name: gpt-oss 120B MXFP4 (vLLM)
-description: OpenAI gpt-oss-120b, very fast on GB10 (~57-60 tok/s)
+description: OpenAI gpt-oss-120b on the standard vLLM image (CUDA 13.0, works with driver 580), ~30 tok/s
 engine: vllm
 hf_repo: openai/gpt-oss-120b
 size_gb: 65
 hf_exclude: ["original/*", "metal/*"]   # extra copies of the weights in the repo – not needed
-image: vllm-node-mxfp4
+image: vllm-node
 image_source: eugr
-image_build_args: [--exp-mxfp4]   # built locally (no prebuilt image) – takes a while
-source: eugr recipe openai-gpt-oss-120b.yaml
+image_build_args: []
+# The faster eugr variant (--exp-mxfp4, CUTLASS kernels, ~57 tok/s) is built on
+# nvcr.io/nvidia/pytorch (CUDA 13.1) and fails on driver 580 with
+# "PTX was compiled with an unsupported toolchain". On this image the MoE layers
+# run on the generic Marlin kernels instead.
 aliases: [120b]
-env:
-  VLLM_USE_FLASHINFER_MOE_MXFP4_MXFP8: "1"
+env: {}
 args:
   - --tool-call-parser openai
   - --reasoning-parser openai_gptoss
   - --enable-auto-tool-choice
   - --enable-prefix-caching
-  - --load-format fastsafetensors
-  - --quantization mxfp4
-  - --mxfp4-backend CUTLASS
-  - --mxfp4-layers moe,qkv,o,lm_head
-  - --attention-backend FLASHINFER
-  - --kv-cache-dtype fp8
   - --max-num-batched-tokens 8192
   - --gpu-memory-utilization 0.8

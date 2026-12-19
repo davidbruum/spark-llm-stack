@@ -68,6 +68,7 @@ If llama-swap already runs with keys in `/etc/llama-swap/keys.env` (`LLAMA_SWAP_
 | Rotate an API key | `sudo llmctl key rotate hermes` |
 | Show an API key | `sudo llmctl key show hermes` |
 | Test request | `sudo llmctl test [id]` |
+| Benchmark (concurrent users) | `sudo llmctl bench gpt-oss-120b --users 1,4,8` |
 | Logs | `sudo llmctl logs [llama-swap\|id]` |
 | Updates | `sudo llmctl update` |
 | Firewall | `sudo llmctl firewall` |
@@ -75,6 +76,26 @@ If llama-swap already runs with keys in `/etc/llama-swap/keys.env` (`LLAMA_SWAP_
 | Settings | `sudo llmctl settings` |
 
 Everything is also available in the menu (`sudo llmctl`).
+
+### Benchmarks
+
+`sudo llmctl bench <id> --users 1,4,8` loads the model (the start is not measured) and runs
+`vllm bench serve` against llama-swap, the same path your clients use. Each user level gets its
+own run; at the end you get a table:
+
+```
+Users     Total tok/s  Per user tok/s    TTFT mean     TTFT p99     Done
+1                29.5            30.1     180.2 ms     310.4 ms    16/16
+4                98.7            25.3     402.9 ms     950.1 ms    32/32
+```
+
+- **Total** = all users together, **per user** = what a single user sees (1000 / mean TPOT),
+  **TTFT** = wait until the first token.
+- `--dataset code` (default) uses real coding prompts (InstructCoder). Use it for models with
+  MTP/speculative decoding – random tokens make them look much slower than they are.
+  `--dataset random --in 1024 --out 512` gives fixed lengths for comparisons.
+- Results and full logs: `/var/log/llmctl/bench/<time>-<id>/`. All options: `llmctl bench --help`.
+- GGUF models (llama.cpp) need the base model's tokenizer: `--tokenizer Qwen/Qwen3.6-35B-A3B`.
 
 ### Installing models
 
@@ -145,7 +166,7 @@ The result is a file `models/<id>.yaml` you can review and edit before downloadi
 | ID | Engine | Size | Note |
 |---|---|---|---|
 | `qwen3.8-flash-next` | vLLM (b12x) | ~101 GB | default, multimodal, tested |
-| `gpt-oss-120b` | vLLM (MXFP4) | ~65 GB | image is built locally (takes a while) |
+| `gpt-oss-120b` | vLLM | ~65 GB | standard image (driver 580), ~30 tok/s, tested |
 | `muse-glimmer` | vLLM (official image) | ~26 GB | vision, tool calling |
 | `qwen3.8-27b` | vLLM | ~18 GB | dense 27B model |
 | `qwen3.6-35b-a3b` | llama.cpp | ~22 GB | starts in seconds |
@@ -222,7 +243,8 @@ Background on these issues: [docs/LESSONS-LEARNED.md](docs/LESSONS-LEARNED.md).
 
 - **Running on GB10 hardware:** Flash Next via llama-swap with API keys, web UI and agent integration; `setup.sh` incl. adopting a manual installation.
 - **Checked in the repo:** config generator, recipe import against all 37 eugr recipes (as of 2026-12-17), mod startup script, syntax of all scripts.
-- **Not yet verified on hardware:** the models other than Flash Next, background jobs, firewall. Feedback and issues are welcome.
+- **Also running on GB10:** gpt-oss-120b (standard image), Muse Glimmer, background installs with live progress.
+- **Not yet verified on hardware:** Qwen3.8-27B, the Qwen3.6 GGUF, firewall. Feedback and issues are welcome.
 
 ## Acknowledgements
 

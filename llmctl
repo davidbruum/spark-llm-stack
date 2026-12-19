@@ -611,6 +611,141 @@ cmd_settings() {
 
 # ================================================================== Menu
 
+# =================================================================== Benchmark
+
+BENCH_DIR=${LLM_BENCH_DIR:-$LOG_DIR/bench}
+
+bench_usage() {
+  cat <<EOF
+llmctl bench [ID] [options]   – load test through llama-swap (vllm bench serve)
+
+  --users N[,N…]     concurrent users, several levels possible   (default: 1,4)
+  --prompts N        requests per level                          (default: 8 × users, min. 16)
+  --dataset D        code   = real coding prompts (InstructCoder) (default)
+                     random = random tokens, fixed lengths (--in/--out)
+  --in N             input tokens per request  (random only)     (default: 1024)
+  --out N            output tokens per request                   (default: 512)
+  --tokenizer REPO   HF repo with the tokenizer (needed for GGUF models)
+
+  Examples:  sudo llmctl bench gpt-oss-120b --users 1,2,4,8
+             sudo llmctl bench qwen3.8-flash-next --users 4 --dataset random
+EOF
+}
+
+bench_image() {  # image that runs the benchmark client (needs vllm inside)
+  local c
+  for c in "$@" vllm-node vllm-node-b12x; do
+    [[ -n $c ]] && image_exists "$c" && { echo "$c"; return 0; }
+  done
+  return 1
+}
+
+cmd_bench() {
+  local id="" users="1,4" prompts="" dataset=code in=1024 out=512 tok=""
+  while (($#)); do
+    case $1 in
+      --users) users=$2; shift ;;
+      --prompts) prompts=$2; shift ;;
+      --dataset) dataset=$2; shift ;;
+      --in) in=$2; shift ;;
+      --out) out=$2; shift ;;
+      --tokenizer) tok=$2; shift ;;
+      -h|--help) bench_usage; return 0 ;;
+      -*) err "Unknown option $1"; bench_usage; return 1 ;;
+      *) id=$1 ;;
+    esac
+    shift
+  done
+  [[ $users =~ ^[0-9]+(,[0-9]+)*$ ]] || die "--users expects numbers, e.g. 1,4,8"
+  [[ $dataset == code || $dataset == random ]] || die "--dataset is code or random"
+  if [[ -z $id ]]; then
+    id=$(pick_enabled "Which model do you want to benchmark?") || return 0
+    users=$(ui_input "Concurrent users (comma-separated levels)" "$users") || return 0
+    [[ $users =~ ^[0-9]+(,[0-9]+)*$ ]] || die "Invalid input: $users"
+  fi
+  py enabled | grep -qx "$id" || die "$id is not enabled – sudo llmctl install $id"
+
+  local ms; ms=$(py model-shell "$id") || return 1; eval "$ms"
+  if [[ -z $tok ]]; then
+    [[ $M_ENGINE == llamacpp ]] && die "GGUF model: please give the base model's tokenizer, e.g. --tokenizer Qwen/Qwen3.6-35B-A3B"
+    tok=$M_HF_REPO
+  fi
+  local img; img=$(bench_image "$([[ $M_ENGINE == vllm ]] && echo "$M_IMAGE")") \
+    || die "No vLLM image found for the benchmark client – install a vLLM model first"
+
+  # Load the model first, so the start time is not measured
+  if ! api GET /running 2>/dev/null | jq -e --arg m "$id" '.running[]? | select(.model==$m and .state=="ready")' >/dev/null 2>&1; then
+    info "Loading $id first (not part of the measurement) …"
+    api POST /v1/chat/completions "$(jq -nc --arg m "$id" '{model:$m,max_tokens:8,messages:[{role:"user",content:"Hi"}]}')" >/dev/null 2>&1 &
+    wait_ready "$id" || return 1
+  fi
+
+  local run_dir; run_dir="$BENCH_DIR/$(date +%Y%m%d-%H%M%S)-$id"
+  mkdir -p "$run_dir"
+  local key; key=$(first_key) || die "No API key"
+  local data_args=()
+  if [[ $dataset == code ]]; then
+    data_args=(--dataset-name hf --dataset-path likaixin/InstructCoder --hf-output-len "$out")
+  else
+    data_args=(--dataset-name random --random-input-len "$in" --random-output-len "$out" --ignore-eos)
+  fi
+
+  local u np failed=0 levels=()
+  IFS=, read -ra levels <<<"$users"
+  info "Benchmark $id · dataset $dataset · output $out tokens · levels: ${levels[*]} users"
+  echo "   Client image: $img · results: $run_dir"
+  for u in "${levels[@]}"; do
+    ((u > 0)) || continue
+    np=${prompts:-$((u * 8 < 16 ? 16 : u * 8))}
+    echo; info "$u concurrent user(s), $np requests …"
+    # Key via environment (not visible in the process list); 'datasets' is missing in some images
+    OPENAI_API_KEY=$key docker run --rm --network host -e OPENAI_API_KEY \
+      -e BENCH_DATASET="$dataset" -e TRANSFORMERS_VERBOSITY=error -e PYTHONWARNINGS=ignore \
+      -v "$(models_dir)/hf:/root/.cache/huggingface" -v "$run_dir:/results" \
+      --entrypoint bash "$img" -c '
+        if [ "$BENCH_DATASET" = code ]; then
+          python3 -c "import datasets" 2>/dev/null || pip install -q datasets >/dev/null 2>&1 \
+            || { echo "pip install datasets failed (internet?)"; exit 1; }
+        fi
+        exec vllm bench serve "$@"' _ \
+      --backend openai-chat --base-url "http://127.0.0.1:$(port)" --endpoint /v1/chat/completions \
+      --model "$tok" --served-model-name "$id" --trust-remote-code \
+      "${data_args[@]}" --num-prompts "$np" --max-concurrency "$u" \
+      --save-result --result-dir /results --result-filename "users-$u.json" \
+      2>&1 | tee "$run_dir/users-$u.log"
+    if [[ -s $run_dir/users-$u.json ]]; then ok "done"
+    else err "Level $u failed – log: $run_dir/users-$u.log"; failed=1; fi
+  done
+
+  bench_summary "$run_dir" "$id"
+  return $failed
+}
+
+bench_summary() {  # bench_summary DIR ID – table from the saved JSON results
+  local dir=$1 id=$2 f
+  compgen -G "$dir/users-*.json" >/dev/null || return 0
+  echo
+  echo "${C_B}Result: $id${C_0}"
+  printf '%-7s %13s %15s %12s %12s %8s\n' "Users" "Total tok/s" "Per user tok/s" "TTFT mean" "TTFT p99" "Done"
+  for f in $(ls "$dir"/users-*.json | sort -V); do
+    jq -r --arg u "$(basename "$f" .json | cut -d- -f2)" '
+      def n(x): if x == null then "?" else (x * 10 | round / 10 | tostring) end;
+      def ms(x): if x == null then "?" else n(x) + " ms" end;
+      [ $u,
+        n(.output_throughput),
+        (if (.mean_tpot_ms // 0) > 0 then n(1000 / .mean_tpot_ms) else "?" end),
+        ms(.mean_ttft_ms),
+        ms(.p99_ttft_ms),
+        (if .completed == null then "?" else "\(.completed)/\(.num_prompts // .completed)" end)
+      ] | @tsv' "$f" | while IFS=$'\t' read -r a b c d e g; do
+        printf '%-7s %13s %15s %12s %12s %8s\n' "$a" "$b" "$c" "$d" "$e" "$g"
+      done
+  done
+  echo
+  echo "   Total = all users together · Per user = what one user sees (1000 / mean TPOT)"
+  echo "   TTFT = wait until the first token · full output: $dir/users-N.log"
+}
+
 cmd_menu() {
   while true; do
     local c
@@ -628,6 +763,7 @@ cmd_menu() {
       showkey  "Show an API key" \
       keys     "List API keys" \
       test     "Test a model" \
+      bench    "Benchmark a model (concurrent users)" \
       logs     "View logs" \
       update   "Updates (llama-swap, images, llama.cpp, repo)" \
       firewall "Firewall rules" \
@@ -649,6 +785,7 @@ cmd_menu() {
       showkey) cmd_key show; read -rp "[Enter] " _ ;;
       keys) clear; cmd_key list; read -rp $'\n[Enter] ' _ ;;
       test) cmd_test; read -rp $'\n[Enter] ' _ ;;
+      bench) cmd_bench; read -rp $'\n[Enter] ' _ ;;
       logs) cmd_logs ;;
       update) cmd_update; read -rp $'\n[Enter] ' _ ;;
       firewall) cmd_firewall; read -rp $'\n[Enter] ' _ ;;
@@ -679,6 +816,8 @@ llmctl – manage spark-llm-stack (no arguments: interactive menu)
   hf-token                     set Hugging Face token
   update                       repo, llama-swap, images, llama.cpp, hf CLI
   test [ID]                    send a test request to a model
+  bench [ID] [--users 1,4,8] [--dataset code|random] [--out N] …
+                               load test with concurrent users (llmctl bench --help)
   logs [llama-swap|ID]         follow logs
   firewall                     ufw rules for the API port
   settings                     edit state/settings.yaml
@@ -707,6 +846,7 @@ main() {
     hf-token) cmd_hf_token ;;
     update) cmd_update ;;
     test) cmd_test "$@" ;;
+    bench) cmd_bench "$@" ;;
     logs) cmd_logs "$@" ;;
     firewall) cmd_firewall ;;
     settings) cmd_settings ;;

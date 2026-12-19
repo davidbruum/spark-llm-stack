@@ -50,6 +50,22 @@ On the first start, b12x searches for the fastest kernel variant for every matri
 ### Keys don't belong in chats or tickets
 Logs pasted for troubleshooting contained API keys. Regenerate such keys before handing them out – in the stack with `llmctl key rotate`.
 
+### gpt-oss-120b: `PTX was compiled with an unsupported toolchain`
+
+The fast eugr variant (`--exp-mxfp4`) is built on `nvcr.io/nvidia/pytorch` with CUDA 13.1, which
+driver 580 (CUDA 13.0) cannot run. The catalog now uses the standard `vllm-node` image: starts in
+about 2.5 minutes, ~30 tok/s for one user (MoE on Marlin kernels instead of CUTLASS). Don't
+upgrade to driver 590 for this – it has a CUDA graph capture deadlock on GB10.
+
+### Times in container logs are UTC
+
+vLLM logs in UTC, `journalctl` in local time. When matching both, shift by the time zone offset.
+
+### `vllm bench serve`: `No module named 'datasets'`
+
+The vLLM images lack the `datasets` package needed for Hugging Face benchmark datasets.
+`llmctl bench` installs it in the throwaway client container.
+
 ## Numbers (Qwen3.8 Flash Next NVFP4)
 
 | | |
@@ -61,7 +77,7 @@ Logs pasted for troubleshooting contained API keys. Regenerate such keys before 
 
 ## Open items
 
-- Test gpt-oss-120b, Muse Glimmer, Qwen3.8-27B and the Qwen3.6 GGUF on real hardware.
+- Test Qwen3.8-27B and the Qwen3.6 GGUF on real hardware.
 - Muse Glimmer uses the official image `vllm/vllm-openai:v0.28.0`; if it fails, switch to `vllm-node`.
 - The eugr recipe for Flash Next was updated on 2026-12-17 (different repo, new variables). Compare before an image update.
 - Optional: bring the default model back automatically after a model switch.
